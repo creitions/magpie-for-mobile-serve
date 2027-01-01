@@ -11,7 +11,7 @@ apk add curl
 curl -fsSL https://github.com/creitions/magpie-for-mobile-serve/main/install.sh | sh
 ```
 执行安装脚本（镜像源）
-若显示 failure 则使用镜像
+若显示 failure 则尝试使用
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/creitions/magpie-for-mobile-serve/main/install.sh | sh
