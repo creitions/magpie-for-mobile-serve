@@ -18,6 +18,26 @@ SCRIPT=${MAGPIE_LAUNCHER:-/usr/local/bin/magpiea}
 WORK=${MAGPIE_HOME:-${HOME:-/root}/.magpie}
 LOG=$WORK/web.log
 
+# ---- 退出陷阱 ----
+# set -e 下任何未捕获的非零退出都会静默结束脚本，用户只能看到一片空白。
+# 这里把退出点（行号）和状态码打出来，并把已创建的对象清理掉。
+# 用全局变量记录当前阶段名，便于定位。
+PHASE="初始化"
+CLEANUP_FILES=""
+cleanup_paths() {
+    for p in $CLEANUP_FILES; do rm -rf "$p" 2>/dev/null || true; done
+}
+on_exit() {
+    rc=$?
+    cleanup_paths
+    if [ $rc -ne 0 ] && [ $rc -ne 1 ]; then
+        echo "错误: 脚本在「$PHASE」阶段退出，状态码 $rc（未被显式报告，见上）" >&2
+    fi
+}
+trap on_exit EXIT
+# 显式错误统一走 die（状态码 1，on_exit 不重复打印）
+die() { echo "错误: $*" >&2; exit 1; }
+
 # 直连源（无前缀）
 DIRECT_SOURCES="
 https://github.com/
@@ -33,15 +53,16 @@ https://gh.nxnow.top/
 https://gh.catmak.name/
 "
 
-die() { echo "错误: $*" >&2; exit 1; }
-
 # ---- 1. 环境检查 ----
+PHASE="环境检查"
 echo "[1/5] 检查环境..."
-[ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ] || die "本脚本用于 arm64，当前是 $(uname -m)"
+arch=$(uname -m || echo unknown)
+[ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] || die "本脚本用于 arm64，当前是 $arch"
 command -v curl >/dev/null 2>&1 || die "缺少 curl，请先: apk add --no-cache curl"
 command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum"
+command -v awk >/dev/null 2>&1 || die "缺少 awk"
 
-mkdir -p "$WORK"
+mkdir -p "$WORK" || die "无法创建 $WORK"
 
 # ---- 2. 测试节点 ----
 # 用「真实 release 资源」的前 5MB 做负载，而不是 tiny 的 HTML 页面：
@@ -54,18 +75,20 @@ PROBE_BYTES=5242880   # 5MB —— 请求的区间大小
 PROBE_TIMEOUT=30      # 30s 超时
 PROBE_MIN=3145728     # 判可用/算速率的阈值：至少 3MB
 
+# 所有 curl 都带 `|| true` 兜底：curl 超时返回 28，在 set -e 下会让整个脚本
+# 直接退出。返回值解析交给 awk，失败就当作探测失败（返回 1），不影响流程。
 probe() {
     url=$1
-    min=${2:-$PROBE_MIN}
-    out=$(curl -s -L -m $PROBE_TIMEOUT --max-time $PROBE_TIMEOUT -r 0-$((PROBE_BYTES - 1)) -o /dev/null \
-        -w '%{http_code} %{size_download} %{time_total}' "$url" 2>/dev/null)
+    out=$(curl -s -L -m "$PROBE_TIMEOUT" --max-time "$PROBE_TIMEOUT" \
+            -r "0-$((PROBE_BYTES - 1))" -o /dev/null \
+            -w '%{http_code} %{size_download} %{time_total}' "$url" 2>/dev/null || true)
     rc=$(printf '%s' "$out" | awk '{print $1}')
     n=$(printf '%s' "$out" | awk '{print $2}')
     t=$(printf '%s' "$out" | awk '{print $3}')
     case "$rc" in 200|206) ;; *) return 1 ;; esac
     # 30s 内至少拿到 3MB 才认这个源可用；否则视为太慢/失败
-    [ "${n:-0}" -ge "$min" ] || return 1
-    awk -v n="$n" -v t="$t" 'BEGIN{printf "%d\n", (t>0 ? n/t : 0)}'
+    awk -v n="${n:-0}" -v m="$PROBE_MIN" 'BEGIN{exit !(n >= m)}' || return 1
+    awk -v n="$n" -v t="$t" 'BEGIN{printf "%d\n", (t>0 ? n/t : 0)}' || return 1
 }
 
 # 单个地址最多试 2 次，取最大速率；都失败返回非 0
@@ -73,7 +96,7 @@ probe_retry() {
     best=""
     i=0
     while [ $i -lt 2 ]; do
-        if t=$(probe "$1" "${2:-$PROBE_BYTES}"); then
+        if t=$(probe "$1" "${2:-$PROBE_MIN}"); then
             if [ -z "$best" ] || awk "BEGIN{exit !($t > $best)}"; then best="$t"; fi
             i=2
         else
@@ -84,14 +107,16 @@ probe_retry() {
     echo "$best"
 }
 
+PHASE="获取版本号"
 echo "[2/5] 获取版本并测试所有候选源..."
 LATEST_PATH="https://github.com/yetone/magpie-releases/releases/latest"
 
 # 测速要一个具体版本的 release 资源，先拿 tag（不依赖测速，避免循环依赖）
+# curl 的退出码用 `|| true` 吞掉，是否能拿到 tag 由 awk 解析结果决定。
 get_version() {
     v=$(curl -sI -L -m 15 -o /dev/null -w '%{url_effective}' "$1" 2>/dev/null \
         | awk -F'releases/tag/' 'NF>1{print $2; exit}' \
-        | awk -F'[?&/]' '{print $1}')
+        | awk -F'[?&/]' '{print $1}' || true)
     [ -n "$v" ] && { echo "$v"; return 0; }
     return 1
 }
@@ -114,11 +139,16 @@ done
 # 5MB 的测速负载）。delta 文件名带「上一版号」，所以先看该版本有哪些 delta 资源：
 # 取 magpie-cli-linux-arm64.from-*.zst 中第一个存在的；取不到就退回完整二进制
 # （只在 Range 下取前 5MB，不会真下 120MB）。
+PHASE="解析测速资产"
 PROBE_ASSET=""
-SUMS_TMP=$(mktemp)
-for pre in "" "https://gh-proxy.com/" "https://hk.gh-proxy.com/"; do
-    curl -s -L -m 20 -o "$SUMS_TMP" "${pre}https://github.com/yetone/magpie-releases/releases/download/${PROBE_VERSION}/SHA256SUMS" 2>/dev/null
-    PROBE_ASSET=$(awk '$2 ~ /^magpie-cli-linux-arm64\.from-.*\.zst$/ {print $2; exit}' "$SUMS_TMP" 2>/dev/null)
+SUMS_TMP=$(mktemp) || die "mktemp 失败"
+CLEANUP_FILES="$CLEANUP_FILES $SUMS_TMP"
+for pre in "" "https://ghproxy.net/" "https://gh-proxy.com/" "https://hk.gh-proxy.com/"; do
+    curl -s -L -m 20 -o "$SUMS_TMP" \
+        "${pre}https://github.com/yetone/magpie-releases/releases/download/${PROBE_VERSION}/SHA256SUMS" \
+        2>/dev/null || true
+    PROBE_ASSET=$(awk '$2 ~ /^magpie-cli-linux-arm64\.from-.*\.zst$/ {print $2; exit}' \
+        "$SUMS_TMP" 2>/dev/null || true)
     [ -n "$PROBE_ASSET" ] && break
 done
 rm -f "$SUMS_TMP"
@@ -127,8 +157,9 @@ echo "      测速负载: $PROBE_ASSET 的前 ${PROBE_BYTES} 字节"
 PROBE_BASE="https://github.com/yetone/magpie-releases/releases/download/${PROBE_VERSION}/${PROBE_ASSET}"
 
 # 排名：每行 "速率 前缀"，按速率降序。不是只留最快的一个。
-RANK=$(mktemp)
-trap 'rm -f "$RANK"' EXIT
+PHASE="测速排名"
+RANK=$(mktemp) || die "mktemp 失败"
+CLEANUP_FILES="$CLEANUP_FILES $RANK"
 : > "$RANK"
 for m in $DIRECT_SOURCES $MIRRORS; do
     if t=$(probe_retry "${m}$PROBE_BASE"); then
@@ -140,60 +171,76 @@ for m in $DIRECT_SOURCES $MIRRORS; do
     fi
 done
 [ -s "$RANK" ] || die "所有候选源都不可用，请检查网络"
-SORTED=$(sort -rn "$RANK")
-best_m=$(echo "$SORTED" | head -1 | awk '{print $2}')
-best_t=$(echo "$SORTED" | head -1 | awk '{print $1}')
-mb=$(awk -v s="$best_t" 'BEGIN{printf "%.2f", s/1048576}')
-echo "      最快源: $best_m (${mb} MB/s)，共 $(echo "$SORTED" | wc -l | tr -d ' ') 个可用源"
+# head 会提前关闭管道（SIGPIPE），不能让它触发 set -e —— 全部 `|| true` + awk 兜底。
+SORTED=$(sort -rn "$RANK" || true)
+best_m=$(printf '%s\n' "$SORTED" | awk 'NR==1{print $2}' || true)
+best_t=$(printf '%s\n' "$SORTED" | awk 'NR==1{print $1}' || true)
+mb=$(awk -v s="$best_t" 'BEGIN{printf "%.2f", s/1048576}' || true)
+n_ok=$(printf '%s\n' "$SORTED" | awk 'NF{n++} END{print n+0}' || true)
+echo "      最快源: $best_m (${mb} MB/s)，共 $n_ok 个可用源"
 
 # ---- 3. 确定版本 ----
+PHASE="获取校验值"
 echo "[3/5] 确认版本..."
-# 第 2 步已经为测速拿过 tag，复用它；若测速前拿的是镜像跳转，也可能是旧值，
-# 所以这里直接用同一个 tag（releases/latest 的指向不会在几秒内变）
+# 第 2 步已经为测速拿过 tag，复用它；releases/latest 的指向不会在几秒内变
 VERSION=$PROBE_VERSION
 echo "      最新版本: $VERSION"
 
-# 该版本的 SHA256SUMS 里取 linux-arm64 的校验值
+# 该版本的 SHA256SUMS 里取 linux-arm64 的校验值。
+# 网络失败 / 空结果都返回空串，由调用方判断 —— 函数本身不能因为 curl 非零
+# 就让 set -e 把整个脚本干掉。
 fetch_sums() {
-    curl -s -L -m 20 "$1" 2>/dev/null | awk '$2=="magpie-cli-linux-arm64"{print $1; exit}'
+    curl -s -L -m 20 "$1" 2>/dev/null \
+        | awk '$2=="magpie-cli-linux-arm64"{print $1; exit}' || true
 }
 GH_REL="https://github.com/yetone/magpie-releases/releases/download/$VERSION"
 SHA256=""
-for u in "${best_m}${GH_REL}/SHA256SUMS" "$GH_REL/SHA256SUMS"; do
-    SHA256=$(fetch_sums "$u") || true
+# 按排名顺序试，直连最后兜底
+for m in $(printf '%s\n' "$SORTED" | awk '{print $2}'); do
+    SHA256=$(fetch_sums "${m}${GH_REL}/SHA256SUMS") || true
     [ -n "$SHA256" ] && { echo "      SHA256: $SHA256"; break; }
 done
+if [ -z "$SHA256" ]; then
+    SHA256=$(fetch_sums "${GH_REL}/SHA256SUMS") || true
+    [ -n "$SHA256" ] && echo "      SHA256: $SHA256"
+fi
 [ -n "$SHA256" ] || die "无法获取 $VERSION 的 SHA256SUMS"
 
 # ---- 4. 按排名顺序尝试下载，第一个成功的就用 ----
-if [ "$("$BIN" --version 2>/dev/null || true)" = "magpie ${VERSION#v}" ]; then
+PHASE="下载并安装"
+CUR_VER=$("$BIN" --version 2>/dev/null || true)
+if [ "$CUR_VER" = "magpie ${VERSION#v}" ]; then
     echo "[4/5] magpie ${VERSION#v} 已安装，跳过下载"
 else
     echo "[4/5] 下载 magpie $VERSION (arm64)..."
-    TMP=$(mktemp -d)
-    trap 'rm -rf "$TMP"' EXIT
+    TMP=$(mktemp -d) || die "mktemp -d 失败"
+    CLEANUP_FILES="$CLEANUP_FILES $TMP"
     INSTALLED=0
-    for m in $(echo "$SORTED" | awk '{print $2}'); do
+    for m in $(printf '%s\n' "$SORTED" | awk '{print $2}'); do
         SRC="${m}${GH_REL}/magpie-cli-linux-arm64"
         echo "      尝试 $SRC"
+        # curl 失败 / 校验失败都要继续下一轮，不能退出 —— `if` 条件里的非零
+        # 状态不会触发 set -e，但 sha256sum 那半段用 `if ...; then` 包住更稳。
         if curl -fsSL -C - --retry 3 --retry-delay 2 --retry-all-errors \
-                -o "$TMP/magpie" "$SRC" 2>/dev/null \
-            && echo "$SHA256  $TMP/magpie" | sha256sum -c - >/dev/null 2>&1; then
-            install -m 755 "$TMP/magpie" "$BIN" || die "安装到 $BIN 失败"
-            INSTALLED=1
-            break
+                -o "$TMP/magpie" "$SRC" 2>/dev/null; then
+            if printf '%s  %s\n' "$SHA256" "$TMP/magpie" | sha256sum -c - >/dev/null 2>&1; then
+                install -m 755 "$TMP/magpie" "$BIN" || die "安装到 $BIN 失败"
+                INSTALLED=1
+                break
+            fi
         fi
         echo "      × 该源下载或校验失败，换下一个源"
         rm -f "$TMP/magpie"
     done
     [ "$INSTALLED" = 1 ] || die "所有源都下载/校验失败，请稍后重试（支持断点续传，重跑即可继续）"
     rm -rf "$TMP"
-    echo "      已安装 $("$BIN" --version)"
+    echo "      已安装 $("$BIN" --version 2>/dev/null || echo '(版本未知)')"
 fi
 
 # ---- 5. 生成 magpiea ----
+PHASE="生成启动脚本"
 echo "[5/5] 生成 $SCRIPT ..."
-cat > "$SCRIPT" <<EOF
+cat > "$SCRIPT" <<EOF || die "写入 $SCRIPT 失败"
 #!/bin/sh
 # magpiea — 启动 magpie 网页管理服务（含网关）
 KEY=$KEY
@@ -220,9 +267,10 @@ EOF
 chmod 755 "$SCRIPT"
 
 # ---- 启动 ----
+PHASE="启动服务"
 echo "启动 magpie web ..."
 mkdir -p "$WORK"
-"$SCRIPT"
+"$SCRIPT" || die "启动 $SCRIPT 失败，请查看 $LOG"
 
 echo
 echo "完成。以后直接敲 magpiea 即可启动。"
