@@ -9,7 +9,7 @@ apk add curl
 
 和
 ```sh
-
+curl -fsSL https://github.com/creitions/magpie-for-mobile-serve/main/install.sh | sh
 ```
 执行安装（使用镜像）
 
