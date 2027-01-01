@@ -21,4 +21,4 @@ curl -fsSL https://raw.githubusercontent.com/creitions/magpie-for-mobile-serve/m
 
 再次启动时直接输入 magpiea 并回车
 
-直接在同一局域网的设备浏览器中输入启动时输出的网址
+直接在同一局域网的设备浏览器中输入启动时输出的网址，或者直接点开输出的链接
